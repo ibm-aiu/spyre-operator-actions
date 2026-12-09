@@ -100,6 +100,7 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
 
 env:
   PREFLIGHT_VERSION: ${{ inputs.preflight_version || '1.21.1' }}
@@ -145,10 +146,20 @@ jobs:
         IMAGE: ${{ inputs.image }}
         REGISTRY_USERNAME: ${{ secrets.registry-username }}
         REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+        GITHUB_ACTOR_NAME: ${{ github.actor }}
+        GITHUB_TOKEN_VALUE: ${{ github.token }}
       run: |
         if [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
-          echo "No registry credentials; assuming a public image."
-          exit 0
+          if [ "${IMAGE%%/*}" = "ghcr.io" ]; then
+            # Fall back to the workflow's GITHUB_TOKEN (packages: read). This
+            # also works for workflow_dispatch, which cannot receive secrets.
+            echo "No registry credentials; using GITHUB_TOKEN for ghcr.io."
+            REGISTRY_USERNAME="$GITHUB_ACTOR_NAME"
+            REGISTRY_PASSWORD="$GITHUB_TOKEN_VALUE"
+          else
+            echo "No registry credentials; assuming a public image."
+            exit 0
+          fi
         fi
         AUTHFILE="${RUNNER_TEMP}/auth.json"
         AUTH=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)

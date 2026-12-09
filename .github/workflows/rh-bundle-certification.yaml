@@ -242,6 +242,7 @@ jobs:
     needs: validate
     permissions:
       contents: read
+      packages: read
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     environment: ${{ inputs.mode == 'submit' && 'rh-certification' || inputs.mode == 'dry-run-fork'
       && 'rh-certification-fork' || '' }}
@@ -480,8 +481,18 @@ jobs:
         TEST_IMAGE: ${{ steps.branch.outputs.test-image }}
         OPERATOR_IMAGE_REGISTRY_USERNAME: ${{ secrets.operator-image-registry-username }}
         OPERATOR_IMAGE_REGISTRY_PASSWORD: ${{ secrets.operator-image-registry-password }}
+        GITHUB_ACTOR_NAME: ${{ github.actor }}
+        GITHUB_TOKEN_VALUE: ${{ github.token }}
       run: |
         set -euo pipefail
+        # Without explicit credentials, use GITHUB_TOKEN (packages: read) for
+        # ghcr.io. This also works for workflow_dispatch, which cannot receive
+        # secrets.
+        if { [ -z "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] || [ -z "$OPERATOR_IMAGE_REGISTRY_PASSWORD" ]; } \
+          && [ "${OPERATOR_IMAGE%%/*}" = "ghcr.io" ]; then
+          OPERATOR_IMAGE_REGISTRY_USERNAME="$GITHUB_ACTOR_NAME"
+          OPERATOR_IMAGE_REGISTRY_PASSWORD="$GITHUB_TOKEN_VALUE"
+        fi
         SRC_ARGS=()
         if [ -n "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] && [ -n "$OPERATOR_IMAGE_REGISTRY_PASSWORD" ]; then
           AUTHFILE="${RUNNER_TEMP}/src-auth.json"
