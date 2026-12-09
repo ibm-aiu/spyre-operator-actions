@@ -513,6 +513,11 @@ jobs:
             # secrets; use the repository secrets instead.
             OPERATOR_IMAGE_REGISTRY_USERNAME="$REPO_REGISTRY_USERNAME"
             OPERATOR_IMAGE_REGISTRY_PASSWORD="$REPO_REGISTRY_PASSWORD"
+            # The username of an IBM Cloud API key is always iamapikey, so it
+            # may be omitted for icr.io.
+            if [ -z "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] && [ "${OPERATOR_IMAGE%%/*}" = "icr.io" ]; then
+              OPERATOR_IMAGE_REGISTRY_USERNAME=iamapikey
+            fi
           fi
         fi
         SRC_ARGS=()
