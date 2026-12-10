@@ -45,6 +45,12 @@
 #   pipeline pushes <branch>-pinned, submits the results and opens the pull
 #   request. `operator_image` and registry credentials are refused.
 #
+# Private operator_image: without explicit credentials, a ghcr.io image is
+#   pulled with GITHUB_TOKEN. For other registries, set the
+#   OPERATOR_IMAGE_REGISTRY_USERNAME and OPERATOR_IMAGE_REGISTRY_PASSWORD
+#   repository secrets (workflow_dispatch) or pass the operator-image-registry-*
+#   secrets (workflow_call).
+#
 # Secrets (environment secrets, not used by dry-run):
 #   PYXIS_API_TOKEN       Partner Connect API key (rh-certification only)
 #   CERT_GITHUB_TOKEN     GitHub token that can sync and push to the fork and
@@ -168,6 +174,14 @@ on:
         description: 'Registry password or token for a private operator_image (dry-run
           only)'
         required: false
+      OPERATOR_IMAGE_REGISTRY_USERNAME:
+        description: 'Fallback for operator-image-registry-username (repository
+          secret on workflow_dispatch). Not used for ghcr.io.'
+        required: false
+      OPERATOR_IMAGE_REGISTRY_PASSWORD:
+        description: 'Fallback for operator-image-registry-password (repository
+          secret on workflow_dispatch). Not used for ghcr.io.'
+        required: false
       PYXIS_API_TOKEN:
         description: 'Partner Connect API key. Prefer an environment secret on
           rh-certification, which takes precedence over a passed value.'
@@ -242,6 +256,7 @@ jobs:
     needs: validate
     permissions:
       contents: read
+      packages: read
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     environment: ${{ inputs.mode == 'submit' && 'rh-certification' || inputs.mode == 'dry-run-fork'
       && 'rh-certification-fork' || '' }}
@@ -480,8 +495,35 @@ jobs:
         TEST_IMAGE: ${{ steps.branch.outputs.test-image }}
         OPERATOR_IMAGE_REGISTRY_USERNAME: ${{ secrets.operator-image-registry-username }}
         OPERATOR_IMAGE_REGISTRY_PASSWORD: ${{ secrets.operator-image-registry-password }}
+        REPO_REGISTRY_USERNAME: ${{ secrets.OPERATOR_IMAGE_REGISTRY_USERNAME }}
+        REPO_REGISTRY_PASSWORD: ${{ secrets.OPERATOR_IMAGE_REGISTRY_PASSWORD }}
+        DEFAULT_REGISTRY_DOMAIN: ${{ vars.OPERATOR_REPO_DOMAIN }}
+        DEFAULT_REGISTRY_USERNAME: ${{ vars.OPERATOR_IMAGE_REGISTRY_DEFAULT_USERNAME }}
+        GITHUB_ACTOR_NAME: ${{ github.actor }}
+        GITHUB_TOKEN_VALUE: ${{ github.token }}
       run: |
         set -euo pipefail
+        if [ -z "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] || [ -z "$OPERATOR_IMAGE_REGISTRY_PASSWORD" ]; then
+          if [ "${OPERATOR_IMAGE%%/*}" = "ghcr.io" ]; then
+            # ghcr.io: use GITHUB_TOKEN (packages: read). This also works for
+            # workflow_dispatch, which cannot receive secrets. The repository
+            # secrets are for other registries and are not sent to ghcr.io.
+            OPERATOR_IMAGE_REGISTRY_USERNAME="$GITHUB_ACTOR_NAME"
+            OPERATOR_IMAGE_REGISTRY_PASSWORD="$GITHUB_TOKEN_VALUE"
+          else
+            # workflow_dispatch cannot receive the hyphenated workflow_call
+            # secrets; use the repository secrets instead.
+            OPERATOR_IMAGE_REGISTRY_USERNAME="$REPO_REGISTRY_USERNAME"
+            OPERATOR_IMAGE_REGISTRY_PASSWORD="$REPO_REGISTRY_PASSWORD"
+            # The username may be omitted for the registry in the
+            # OPERATOR_REPO_DOMAIN variable; the
+            # OPERATOR_IMAGE_REGISTRY_DEFAULT_USERNAME variable is used then.
+            if [ -z "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] && [ -n "$DEFAULT_REGISTRY_USERNAME" ] \
+              && [ "${OPERATOR_IMAGE%%/*}" = "$DEFAULT_REGISTRY_DOMAIN" ]; then
+              OPERATOR_IMAGE_REGISTRY_USERNAME="$DEFAULT_REGISTRY_USERNAME"
+            fi
+          fi
+        fi
         SRC_ARGS=()
         if [ -n "$OPERATOR_IMAGE_REGISTRY_USERNAME" ] && [ -n "$OPERATOR_IMAGE_REGISTRY_PASSWORD" ]; then
           AUTHFILE="${RUNNER_TEMP}/src-auth.json"
