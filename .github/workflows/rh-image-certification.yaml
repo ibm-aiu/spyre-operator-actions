@@ -24,6 +24,15 @@
 #                         config to the Pyxis certification project, so the
 #                         "submit" job never uses these credentials and fails
 #                         when they are set.
+#                         Without them, ghcr.io images are pulled with the
+#                         workflow's GITHUB_TOKEN. On workflow_dispatch, which
+#                         cannot receive these, the REGISTRY_USERNAME and
+#                         REGISTRY_PASSWORD repository secrets are used for
+#                         registries other than ghcr.io. The username may be
+#                         omitted for the registry named by the
+#                         OPERATOR_REPO_DOMAIN variable; the
+#                         OPERATOR_IMAGE_REGISTRY_DEFAULT_USERNAME variable is
+#                         used then.
 #   RHCERT_COMPONENT_ID   (variable) default certification component ID, used
 #                         when the `component_id` input is empty.
 
@@ -93,6 +102,14 @@ on:
       registry-password:
         description: 'Registry password or token for a private image (check only)'
         required: false
+      REGISTRY_USERNAME:
+        description: 'Fallback for registry-username (repository secret on
+          workflow_dispatch). Not used for ghcr.io.'
+        required: false
+      REGISTRY_PASSWORD:
+        description: 'Fallback for registry-password (repository secret on
+          workflow_dispatch). Not used for ghcr.io.'
+        required: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.image }}-${{ inputs.tag }}
@@ -146,16 +163,32 @@ jobs:
         IMAGE: ${{ inputs.image }}
         REGISTRY_USERNAME: ${{ secrets.registry-username }}
         REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+        REPO_REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+        REPO_REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        DEFAULT_REGISTRY_DOMAIN: ${{ vars.OPERATOR_REPO_DOMAIN }}
+        DEFAULT_REGISTRY_USERNAME: ${{ vars.OPERATOR_IMAGE_REGISTRY_DEFAULT_USERNAME }}
         GITHUB_ACTOR_NAME: ${{ github.actor }}
         GITHUB_TOKEN_VALUE: ${{ github.token }}
       run: |
         if [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
           if [ "${IMAGE%%/*}" = "ghcr.io" ]; then
-            # Fall back to the workflow's GITHUB_TOKEN (packages: read). This
+            # ghcr.io: use the workflow's GITHUB_TOKEN (packages: read). This
             # also works for workflow_dispatch, which cannot receive secrets.
+            # The REGISTRY_USERNAME/REGISTRY_PASSWORD repository secrets are
+            # for other registries and are not sent to ghcr.io.
             echo "No registry credentials; using GITHUB_TOKEN for ghcr.io."
             REGISTRY_USERNAME="$GITHUB_ACTOR_NAME"
             REGISTRY_PASSWORD="$GITHUB_TOKEN_VALUE"
+          elif [ -n "$REPO_REGISTRY_PASSWORD" ] \
+            && { [ -n "$REPO_REGISTRY_USERNAME" ] \
+              || { [ -n "$DEFAULT_REGISTRY_USERNAME" ] && [ "${IMAGE%%/*}" = "$DEFAULT_REGISTRY_DOMAIN" ]; }; }; then
+            # workflow_dispatch cannot receive the hyphenated workflow_call
+            # secrets; use the repository secrets instead. The username may be
+            # omitted for the registry in the OPERATOR_REPO_DOMAIN variable; the
+            # OPERATOR_IMAGE_REGISTRY_DEFAULT_USERNAME variable is used then.
+            echo "Using the REGISTRY_USERNAME/REGISTRY_PASSWORD secrets for ${IMAGE%%/*}."
+            REGISTRY_USERNAME="${REPO_REGISTRY_USERNAME:-$DEFAULT_REGISTRY_USERNAME}"
+            REGISTRY_PASSWORD="$REPO_REGISTRY_PASSWORD"
           else
             echo "No registry credentials; assuming a public image."
             exit 0
