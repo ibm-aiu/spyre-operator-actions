@@ -3,14 +3,16 @@
 # | SPDX-License-Identifier: Apache-2.0                               |
 # +-------------------------------------------------------------------+
 
-name: Sync Open PRs to Project
+name: Sync Issues and PRs to Projects
 
-# Scans all repositories in the ibm-aiu organization and adds their open PRs
-# to the organization Project https://github.com/orgs/ibm-aiu/projects/2
+# Scans all repositories in the ibm-aiu organization and adds:
+# - Open PRs to the organization Project https://github.com/orgs/ibm-aiu/projects/2
+# - Open Issues to the organization Project https://github.com/orgs/ibm-aiu/projects/1
+#
 # - REST API (gh api orgs/.../repos) discovers all repos automatically
-# - REST API (gh api repos/.../pulls) lists the open PRs
-# - GraphQL API (addProjectV2ItemById) adds each PR to the Project
-#   (idempotent: PRs already in the Project are left as-is)
+# - REST API (gh api repos/.../pulls or issues) lists open PRs and issues
+# - GraphQL API (addProjectV2ItemById) adds each item to the Project
+#   (idempotent: items already in the Project are left as-is)
 
 on:
   schedule:
@@ -28,23 +30,38 @@ permissions:
 
 env:
   PROJECT_ORG: ibm-aiu
-  PROJECT_NUMBER: "2"
 
 jobs:
-  sync-prs:
+  sync:
+    name: Sync ${{ matrix.display-name }} to Project ${{ matrix.project-number }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - item-type: prs
+            display-name: PRs
+            project-number: "2"
+          - item-type: issues
+            display-name: Issues
+            project-number: "1"
+
     steps:
-    - name: Add open PRs to Project
+    - name: Add open ${{ matrix.display-name }} to Project ${{ matrix.project-number }}
       env:
-        # GITHUB_TOKEN cannot access organization Projects (v2) nor PRs in
+        # GITHUB_TOKEN cannot access organization Projects (v2) nor items in
         # other repositories. Store a fine-grained PAT as PROJECT_SYNC_TOKEN
         # (resource owner: ibm-aiu, access: all repositories) with:
         #   - Repository permission:   Metadata: Read
+        #   - Repository permission:   Issues: Read
         #   - Repository permission:   Pull requests: Read
         #   - Organization permission: Projects: Read and write
         # (classic PAT alternative: "repo" and "project" scopes)
         GH_TOKEN: ${{ secrets.PROJECT_SYNC_TOKEN }}
         INPUT_REPOSITORIES: ${{ inputs.repositories }}
+        ITEM_TYPE: ${{ matrix.item-type }}
+        DISPLAY_NAME: ${{ matrix.display-name }}
+        PROJECT_NUMBER: ${{ matrix.project-number }}
       run: |
         set -euo pipefail
 
@@ -82,11 +99,19 @@ jobs:
         ADDED=0
         FAILED=0
         {
-          echo "## Sync PRs to Project ${PROJECT_ORG}/${PROJECT_NUMBER}"
+          echo "## Sync ${DISPLAY_NAME} to Project ${PROJECT_ORG}/${PROJECT_NUMBER}"
           echo ""
-          echo "| Repository | Open PRs | Added/Present | Failed |"
+          echo "| Repository | Open ${DISPLAY_NAME} | Added/Present | Failed |"
           echo "|---|---|---|---|"
         } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$ITEM_TYPE" = "issues" ]; then
+          ENDPOINT="issues"
+          JQ_FILTER='.[] | select(.pull_request == null) | "\(.number) \(.node_id)"'
+        else
+          ENDPOINT="pulls"
+          JQ_FILTER='.[] | "\(.number) \(.node_id)"'
+        fi
 
         for REPO in $REPOS; do
           # Validate input format (owner/name)
@@ -95,12 +120,12 @@ jobs:
             continue
           fi
 
-          echo "Scanning $REPO"
+          echo "Scanning $REPO for open ${ITEM_TYPE}"
 
-          # List open PRs (REST); node_id is the GraphQL content ID
-          if ! PR_LIST=$(gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
-              --jq '.[] | "\(.number) \(.node_id)"'); then
-            echo "::warning::Unable to list PRs for $REPO"
+          # List open items (REST); node_id is the GraphQL content ID
+          if ! ITEM_LIST=$(gh api --paginate "repos/${REPO}/${ENDPOINT}?state=open&per_page=100" \
+              --jq "$JQ_FILTER"); then
+            echo "::warning::Unable to list ${ITEM_TYPE} for $REPO"
             FAILED=$((FAILED + 1))
             echo "| ${REPO} | - | 0 | error |" >> "$GITHUB_STEP_SUMMARY"
             continue
@@ -109,11 +134,11 @@ jobs:
           TOTAL=0
           OK=0
           ERR=0
-          while read -r PR_NUMBER NODE_ID; do
+          while read -r ITEM_NUMBER NODE_ID; do
             [ -z "${NODE_ID:-}" ] && continue
             TOTAL=$((TOTAL + 1))
 
-            # Add PR to Project (GraphQL); returns the existing item if already added
+            # Add item to Project (GraphQL); returns the existing item if already added
             if gh api graphql \
                 -f project="$PROJECT_ID" \
                 -f content="$NODE_ID" \
@@ -123,13 +148,13 @@ jobs:
                       item { id }
                     }
                   }' > /dev/null; then
-              echo "  ${REPO}#${PR_NUMBER} synced"
+              echo "  ${REPO}#${ITEM_NUMBER} synced"
               OK=$((OK + 1))
             else
-              echo "::warning::Failed to add ${REPO}#${PR_NUMBER}"
+              echo "::warning::Failed to add ${REPO}#${ITEM_NUMBER}"
               ERR=$((ERR + 1))
             fi
-          done <<< "$PR_LIST"
+          done <<< "$ITEM_LIST"
 
           ADDED=$((ADDED + OK))
           FAILED=$((FAILED + ERR))
