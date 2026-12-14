@@ -11,6 +11,18 @@ inputs:
     description: 'Directory containing the spyre-operator checkout'
     required: false
     default: '.'
+  mcp-render-timeout:
+    description: 'Seconds to wait for the master pool to render the MachineConfig, while the pool is paused. The step fails when this runs out.'
+    required: false
+    default: '120'
+  mcp-update-timeout:
+    description: 'Seconds to wait for the master pool to roll the MachineConfig out before CRC is stopped. CRC is stopped anyway when this runs out, so a slow pool costs time, not a failure.'
+    required: false
+    default: '600'
+  vm-api-grace:
+    description: 'Seconds to wait, after a failed "crc start", for the API server in the VM to answer before the VM is stopped for the next attempt. The VM is stopped either way; the wait tells whether the start was slow or stuck.'
+    required: false
+    default: '120'
 
 runs:
   using: 'composite'
@@ -18,43 +30,92 @@ runs:
     - name: Apply MachineConfig
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MCP_RENDER_TIMEOUT: ${{ inputs.mcp-render-timeout }}
+        MCP_UPDATE_TIMEOUT: ${{ inputs.mcp-update-timeout }}
+        VM_API_GRACE: ${{ inputs.vm-api-grace }}
       run: |
         #!/bin/bash -eu
 
+        # The waits, the checks and the diagnostics are in scripts/crc-restart-lib.bash (tested by
+        # scripts/test-crc-restart-lib.bash). Lines that start with "CRC-RESTART:" are the results of the waits and
+        # of the starts: grep them across runs to see how long things take.
+        # shellcheck source=scripts/crc-restart-lib.bash
+        source "${ACTION_PATH}/../../../scripts/crc-restart-lib.bash"
+
+        MACHINECONFIG=50-spyre-device-plugin-selinux-minimal
+        # What the diagnostics print is also kept here, and uploaded with the other component logs.
+        mkdir -p logs
+        export DIAG_FILE="${PWD}/logs/crc-restart-diagnostics.log"
+        : > "${DIAG_FILE}"
+
         oc patch mcp master --type=merge -p '{"spec":{"paused":true}}'
-        oc get mcp master -o jsonpath="{.status.configuration} {.spec.configuration}"
         echo "Apply MachineConfig"
-        cat config/machineconfig/amd64/50-spyre-device-plugin-selinux-minimal.yaml \
+        cat config/machineconfig/amd64/${MACHINECONFIG}.yaml \
           | sed -e 's@machineconfiguration.openshift.io/role: worker@machineconfiguration.openshift.io/role: master@g' \
           | oc apply -f -
-        sleep 10
-        oc get mcp master -o jsonpath="{.status.configuration} {.spec.configuration}"
+
+        # Unpause only after the pool has rendered the MachineConfig into the config it wants. A fixed "sleep 10"
+        # was not long enough in 2 of 37 runs (2-19 Nov 2026): the pool was unpaused before it had noticed the new
+        # MachineConfig. One of those two runs failed all three "crc start" attempts.
+        if ! wait_for_mcp_render "${MACHINECONFIG}" "${MCP_RENDER_TIMEOUT}"; then
+          echo "::error::The master pool did not render ${MACHINECONFIG} within ${MCP_RENDER_TIMEOUT}s"
+          exit 1
+        fi
         oc patch mcp master --type=merge -p '{"spec":{"paused":false}}'
 
-        sleep 60
-        sudo -su $USER crc stop -f
+        # Stop CRC only when the pool has rolled the MachineConfig out (the node reboots for it). This was
+        # "sleep 60", and the stop that followed took about two minutes and had to power the VM off in 37 of 37
+        # runs (2-19 Nov 2026). Whether the pool was the reason is what the crc-stop line below shows: it says
+        # whether the stop was clean.
+        if ! wait_for_mcp_updated "${MACHINECONFIG}" "${MCP_UPDATE_TIMEOUT}"; then
+          echo "::warning::The master pool did not finish within ${MCP_UPDATE_TIMEOUT}s; stopping CRC anyway"
+          capture_host_diagnostics
+          capture_vm_diagnostics "the master pool did not finish rolling out the MachineConfig"
+        fi
+
+        stop_log=$(mktemp)
+        stop_started=$(date +%s)
+        crc_cmd crc stop -f 2>&1 | tee "${stop_log}"
+        if grep -q "Forcibly stopped" "${stop_log}"; then
+          crc_note "crc-stop result=forced elapsed=$(($(date +%s) - stop_started))s (the graceful stop did not finish and the VM was powered off)"
+        else
+          crc_note "crc-stop result=clean elapsed=$(($(date +%s) - stop_started))s"
+        fi
         # Give the VM time to fully shut down before restarting
         sleep 30
 
         # Retry crc start up to 3 times — under runner load the internal API
         # server readiness check can time out on the first attempt.
-        CRC_START_RETRIES=0
+        # "crc start" gives up on the API server after about 4 minutes. That was the reason of every failed start
+        # in the logs of 2-19 Nov 2026 (11 of 37 runs), but not why the API server was slow. So after a failure
+        # the runner and the VM are looked at while they are still in that state, and the VM is then given
+        # VM_API_GRACE seconds to answer before it is stopped. The VM is stopped and started again in any case
+        # (see wait_for_vm_api for why); the wait tells whether the failed start was slow or stuck.
+        CRC_START_ATTEMPT=1
         CRC_START_MAX=3
-        while [ $CRC_START_RETRIES -lt $CRC_START_MAX ]; do
-          echo "Starting CRC (attempt $((CRC_START_RETRIES+1))/$CRC_START_MAX)..."
-          if sudo -su $USER crc start; then
+        while :; do
+          echo "Starting CRC (attempt ${CRC_START_ATTEMPT}/${CRC_START_MAX})..."
+          start_started=$(date +%s)
+          if crc_cmd crc start; then
+            crc_note "crc-start attempt=${CRC_START_ATTEMPT} result=ok elapsed=$(($(date +%s) - start_started))s"
             echo "CRC started successfully."
             break
           fi
-          CRC_START_RETRIES=$((CRC_START_RETRIES+1))
-          if [ $CRC_START_RETRIES -lt $CRC_START_MAX ]; then
-            echo "crc start failed — stopping and retrying in 60s..."
-            sudo -su $USER crc stop -f || true
-            sleep 60
-          else
-            echo "ERROR: crc start failed after $CRC_START_MAX attempts."
+          crc_note "crc-start attempt=${CRC_START_ATTEMPT} result=failed elapsed=$(($(date +%s) - start_started))s"
+          capture_host_diagnostics
+          capture_vm_diagnostics "after the failed crc start, attempt ${CRC_START_ATTEMPT}"
+          if [ "${CRC_START_ATTEMPT}" -ge "${CRC_START_MAX}" ]; then
+            # The VM is left running, for the step "Capture CRC failure diagnostics".
+            echo "ERROR: crc start failed after ${CRC_START_MAX} attempts."
             exit 1
           fi
+          wait_for_vm_api "${VM_API_GRACE}" || true
+          echo "crc start failed — stopping and retrying in 60s..."
+          crc_cmd crc stop -f || true
+          sleep 60
+          CRC_START_ATTEMPT=$((CRC_START_ATTEMPT + 1))
         done
 
         while : ; do

@@ -257,7 +257,7 @@ secrets:
 5. Apply E2E configuration patches.
 6. Provision OpenShift Local via `crc-org/crc-github-action` (16 vCPUs, 15.2 GB RAM, 128 GB disk).
 7. Authenticate to the CRC cluster, update the global pull secret, and push test images to the CRC registry.
-8. Apply the Spyre device plugin SELinux `MachineConfig` and restart the CRC cluster.
+8. Apply the Spyre device plugin SELinux `MachineConfig` and restart the CRC cluster. The `master` pool is unpaused once it has rendered the `MachineConfig`, and CRC is stopped once the pool has rolled it out (not after a fixed sleep). If `crc start` fails, the runner and the VM are inspected before the VM is stopped for the next attempt (up to 3). Results of the waits and starts are printed as `CRC-RESTART:` lines, and the diagnostics are in `logs/crc-restart-diagnostics.log` of the `component-logs` artifact. The waits and diagnostics are in `scripts/crc-restart-lib.bash`.
 9. Start background log capture across Spyre components.
 10. Run `make e2e-test`.
 11. Collect diagnostic dumps and upload component logs as workflow artifacts.

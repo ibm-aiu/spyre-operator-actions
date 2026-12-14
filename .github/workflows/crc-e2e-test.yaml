@@ -163,7 +163,11 @@ jobs:
     # Reusable action: Apply the Spyre device plugin SELinux MachineConfig
     # and restart the CRC cluster for it to take effect
     - name: Apply MachineConfig
-      timeout-minutes: 30
+      # A restart that works takes 10-25 minutes (2-19 Nov 2026). Three failed "crc start" attempts take about
+      # 6 minutes each, and between them the step now looks at the VM and waits up to 2 minutes for its API server;
+      # it also waits up to 10 minutes for the pool. The sum must stay below this limit, or the step is cut off
+      # before it prints its summary.
+      timeout-minutes: 45
       uses: ./spyre-operator-actions/.github/actions/apply-machineconfig
       with:
         working-directory: ${{ inputs.path }}

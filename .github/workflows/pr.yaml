@@ -11,6 +11,9 @@ on:
       - 'scripts/patch-e2e-config.bash'
       - 'scripts/test-patch-e2e-config.bash'
       - '.github/workflows/test-patch-e2e-config.yaml'
+      - 'scripts/crc-restart-lib.bash'
+      - 'scripts/test-crc-restart-lib.bash'
+      - '.github/actions/apply-machineconfig/**'
 
 permissions: read-all
 
@@ -22,3 +25,12 @@ jobs:
 
     - name: Run patch-e2e-config tests
       run: bash scripts/test-patch-e2e-config.bash
+
+  test-crc-restart:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    # Fake oc, ssh and clock: no cluster and no CRC are needed.
+    - name: Run crc-restart-lib tests
+      run: bash scripts/test-crc-restart-lib.bash
